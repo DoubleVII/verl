@@ -188,27 +188,86 @@ def test_grrm_parser_and_validation_parity():
     )
 
 
-@pytest.mark.parametrize("metric", ["f1", "f2"])
+@pytest.mark.parametrize("variant", ["critical_combined_minor", "critical_trimmed", "critical_micro"])
+@pytest.mark.parametrize("envelope", ["plain", "thinking", "closing_only", "empty_thinking_prefill"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_inst_analysis_final_json(variant, envelope, empty):
+    # These three prompts use the same compact score10 schema and final fence.
+    answer = (
+        "# Analysis\nCompare source and candidate.\n# Final JSON\n```json\n"
+        + json.dumps(pred() if empty else pred("one", score=8))
+        + "\n```"
+    )
+    if envelope == "thinking":
+        answer = "<thinking>Check meanings.</thinking>" + answer
+    elif envelope == "closing_only":
+        answer = "Check meanings.</thinking>" + answer
+    elif envelope == "empty_thinking_prefill":
+        answer = "</thinking>" + answer
+    result = compute_score(
+        "candidate_error_prediction",
+        answer,
+        gold() if empty else gold("one"),
+        dict(
+            src_text=SOURCE,
+            prompt_type="inst",
+            prompt_variant=variant,
+            response_format="candidate_relaxed",
+            think_tag="thinking",
+        ),
+    )
+    if envelope in ("closing_only", "empty_thinking_prefill"):
+        assert result["valid_output"] == 0
+        assert result["score"] == -1
+    else:
+        assert result["valid_output"] == 1
+        assert result["score"] == pytest.approx(1 if empty else 0.988)
+
+
 @pytest.mark.parametrize(
-    "p,g,f1,f2",
+    "text",
     [
-        (pred(), gold(), 1, 1),
-        (pred(), gold("one"), 0, 0),
-        (pred("one"), gold(), 0, 0),
-        (pred("one"), gold("one"), 1, 1),
-        (pred("one"), gold("four"), 0, 0),
-        (pred("one"), gold("one", "two"), 2 / 3, 5 / 9),
-        (pred("one", "two"), gold("one"), 2 / 3, 5 / 6),
-        (pred("one", "one"), gold("one"), 2 / 3, 5 / 6),
-        (pred("one two"), gold("one", "four"), 2 * math.sqrt(0.5) / 3, 5 * math.sqrt(0.5) / 9),
+        "a</think>{}",
+        "</think>{}",
+        "a</think>b</think>{}",
+        "<THINK>a</think>{}",
+        "a< think>b</think>{}",
+        "a</think><think>b</think>{}",
+        "a</think>```json\n{}\n```\n```broken",
     ],
 )
-def test_localization_metric_and_penalties(metric, p, g, f1, f2):
+def test_malformed_prefilled_thinking(text):
+    assert reward(text.replace("{}", json.dumps(pred("one"))))["valid_output"] == 0
+
+
+@pytest.mark.parametrize("metric", ["f1", "f2", "f3"])
+@pytest.mark.parametrize(
+    "p,g,f1,f2,f3",
+    [
+        (pred(), gold(), 1, 1, 1),
+        (pred(), gold("one"), 0, 0, 0),
+        (pred("one"), gold(), 0, 0, 0),
+        (pred("one"), gold("one"), 1, 1, 1),
+        (pred("one"), gold("four"), 0, 0, 0),
+        (pred("one"), gold("one", "two"), 2 / 3, 5 / 9, 10 / 19),
+        (pred("one", "two"), gold("one"), 2 / 3, 5 / 6, 10 / 11),
+        (pred("one", "one"), gold("one"), 2 / 3, 5 / 6, 10 / 11),
+        (
+            pred("one two"),
+            gold("one", "four"),
+            2 * math.sqrt(0.5) / 3,
+            5 * math.sqrt(0.5) / 9,
+            10 * math.sqrt(0.5) / 19,
+        ),
+    ],
+)
+def test_localization_metric_and_penalties(metric, p, g, f1, f2, f3):
     row = reward(p, g, localization_metric=metric, miss_penalty_weight=0.6, score_scale_factor=2)
     baseline = reward(p, g, miss_penalty_weight=0.6, score_scale_factor=2)
     assert row["span_f1"] == pytest.approx(f1)
     assert row["span_f2"] == pytest.approx(f2)
-    assert row["localization_reward"] == pytest.approx(f1 if metric == "f1" else f2)
+    assert row["span_f3"] == pytest.approx(f3)
+    assert row["localization_reward"] == pytest.approx({"f1": f1, "f2": f2, "f3": f3}[metric])
     for key in ("calibration_loss", "calibration_penalty", "miss_penalty", "match_count"):
         assert row[key] == baseline[key]
     assert row["score"] == pytest.approx(
@@ -220,13 +279,13 @@ def test_localization_metric_and_penalties(metric, p, g, f1, f2):
         assert row == baseline
 
 
-@pytest.mark.parametrize("metric", [None, True, 2, "F2", "f3", []])
+@pytest.mark.parametrize("metric", [None, True, 2, "F2", "f4", []])
 def test_invalid_localization_metric(metric):
     with pytest.raises(ValueError, match="localization_metric"):
         reward(pred(), localization_metric=metric)
 
 
-@pytest.mark.parametrize("metric", ["f1", "f2"])
+@pytest.mark.parametrize("metric", ["f1", "f2", "f3"])
 def test_localization_batch_and_invalid_output(metric, capsys):
     ps = [pred("one"), pred("one", "two"), "bad"]
     gs = [gold("one", "two"), gold("one"), gold("one")]
@@ -242,11 +301,12 @@ def test_localization_batch_and_invalid_output(metric, capsys):
         reward(p, g, localization_metric=metric, miss_penalty_weight=0.6) for p, g in zip(ps, gs, strict=True)
     ]
     assert rows[-1]["score"] == -1
-    assert rows[-1]["localization_reward"] == rows[-1]["span_f2"] == 0
+    assert rows[-1]["localization_reward"] == rows[-1]["span_f2"] == rows[-1]["span_f3"] == 0
     summary = json.loads(capsys.readouterr().out.split(" ", 1)[1])
     assert summary["parameters"]["localization_metric"] == metric
     assert summary["parameters"]["miss_penalty_weight"] == 0.6
     means = summary["batch_mean"]
+    assert means["span_f3"] == pytest.approx(sum(row["span_f3"] for row in rows) / len(rows))
     assert means["score"] == pytest.approx(
         means["localization_reward"]
         - means["calibration_penalty"]

@@ -50,6 +50,7 @@ def _parse(text, think_tag):
     opening, closing = f"<{think_tag}>", f"</{think_tag}>"
     pattern = rf"<\s*/?\s*{re.escape(think_tag)}(?![A-Za-z0-9_-])"
     if re.search(pattern, text, re.I):
+        # Thinking, when present, must have one complete opening/closing pair.
         match = re.fullmatch(rf"{re.escape(opening)}(.*?){re.escape(closing)}\s*(.+)", text, re.S)
         if not match or not match[1].strip() or any(re.search(pattern, p, re.I) for p in match.groups()):
             return None
@@ -74,12 +75,12 @@ def compute_score(
     Reference/configuration errors raise; malformed predictions receive -1 * scale.
     Calibration sum uses a fixed reference denominator so extra zero-score predictions
     cannot dilute existing calibration errors. Valid rewards have no fixed lower bound.
-    localization_metric selects f1 (default) or recall-oriented f2; assignment and
+    localization_metric selects f1 (default), f2 or f3; assignment and
     calibration targets remain position-only. localization_reward is the selected
-    unscaled component; span_f1 and span_f2 always report their respective metrics.
+    unscaled component; span_f1, span_f2 and span_f3 always report their respective metrics.
     """
-    if localization_metric not in ("f1", "f2"):
-        raise ValueError("localization_metric must be f1 or f2")
+    if localization_metric not in ("f1", "f2", "f3"):
+        raise ValueError("localization_metric must be f1, f2 or f3")
     for name, value in (
         ("calibration_weight", calibration_weight),
         ("miss_penalty_weight", miss_penalty_weight),
@@ -108,6 +109,7 @@ def compute_score(
         span_recall=0.0,
         span_f1=0.0,
         span_f2=0.0,
+        span_f3=0.0,
         localization_reward=0.0,
         prediction_count=0,
         reference_count=m,
@@ -133,6 +135,8 @@ def compute_score(
         proxy = score_spans(source, spans, gold)
         # With soft TP, FP=n-TP and FN=m-TP, F2 simplifies to 5*TP/(n+4*m).
         f2 = 5 * proxy["tp"] / (n + 4 * m) if n + m else 1.0
+        # F3 gives FN nine times the denominator weight of FP.
+        f3 = 10 * proxy["tp"] / (n + 9 * m) if n + m else 1.0
         targets = {i: w for i, _, w in proxy["matching"]}
         coverage = {j: w for _, j, w in proxy["matching"]}
         errors = sum((span["confidence"] - targets.get(i, 0.0)) ** 2 for i, span in enumerate(spans))
@@ -143,7 +147,8 @@ def compute_score(
             span_recall=proxy["recall"],
             span_f1=proxy["f1"],
             span_f2=f2,
-            localization_reward=proxy["f1"] if localization_metric == "f1" else f2,
+            span_f3=f3,
+            localization_reward={"f1": proxy["f1"], "f2": f2, "f3": f3}[localization_metric],
             prediction_count=n,
             match_count=len(proxy["matching"]),
             calibration_loss=calibration,
@@ -191,6 +196,7 @@ def _batch_summary(results, parameters):
                 "score",
                 "span_f1",
                 "span_f2",
+                "span_f3",
                 "localization_reward",
                 "calibration_loss",
                 "calibration_penalty",
