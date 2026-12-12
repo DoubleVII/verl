@@ -216,6 +216,17 @@ agent:
   # default agent loop to use if `agent_name` not set in RL dataset
   default_agent_loop: single_turn_agent
 
+  # Search post-edit evidence limits, measured using the actor tokenizer.
+  search_post_edit:
+    field_token_limits:
+      title: 512
+      url: 512
+      snippet: 512
+      summary: 800
+      content: 2048
+    max_tool_response_tokens: 8192
+    compress_url_and_score: true
+
   # custom agent loop config path, which should contain list of configs to intialize AgentLoop instances.
   # https://hydra.cc/docs/advanced/instantiate_objects/overview/
   #

@@ -74,6 +74,10 @@ def tool_statistics(nt, size):
             tools = [m for m in trace if isinstance(m, dict) and m.get("role") == "tool"]
         except (ValueError, TypeError):
             tools = []
+        recovered = [m for m in tools if m.get("metadata", {}).get("recovery_reason")]
+        for message in recovered:
+            stats["recovery_" + message["metadata"]["recovery_reason"]] += 1
+        stats["recovered_rollouts"] += int(bool(recovered) and nt["post_edit_termination"][i] == "finished")
         rounds = int(nt["post_edit_search_rounds"][i]) if "post_edit_search_rounds" in nt else len(tools)
         queries = (
             int(nt["post_edit_search_calls"][i])
@@ -85,6 +89,9 @@ def tool_statistics(nt, size):
         stats["searched_rollouts"] += int(rounds > 0)
         for message in tools:
             for item in message.get("metadata", {}).get("search_metadata", []):
+                compression = item.get("compression", {})
+                for key in ("field_truncations", "dropped_results", "original_tokens", "compacted_tokens"):
+                    stats[key] += compression.get(key, 0)
                 meta = item.get("meta", {})
                 stats["observed_queries"] += 1
                 stats["cache_hits"] += int(bool(meta.get("cache_hit")))
@@ -95,7 +102,7 @@ def tool_statistics(nt, size):
             try:
                 evidence = loads(message["content"])
                 for row in evidence.get("results_by_span", []):
-                    stats["empty_queries"] += int(not row.get("results"))
+                    stats["empty_queries"] += int(not any(not r.get("omitted") for r in row.get("results", [])))
                 stats["truncated_batches"] += int(bool(evidence.get("truncated")))
             except (ValueError, TypeError, KeyError, AttributeError):
                 pass
@@ -285,6 +292,14 @@ class SearchPostEditGroupRewardModelProcessor:
                     "filtered_results",
                     "empty_queries",
                     "truncated_batches",
+                    "field_truncations",
+                    "dropped_results",
+                    "original_tokens",
+                    "compacted_tokens",
+                    "recovery_context_limit",
+                    "recovery_search_failed",
+                    "recovery_invalid_output",
+                    "recovered_rollouts",
                 )
             )
         )

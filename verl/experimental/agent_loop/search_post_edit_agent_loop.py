@@ -1,4 +1,4 @@
-"""Fail-fast Hermes rollout supporting INST or fitted thinking-tag responses."""
+"""Hermes search rollout with token-budgeted evidence and bounded error recovery."""
 
 import asyncio
 import copy
@@ -12,10 +12,14 @@ from verl.experimental.agent_loop.agent_loop import (
 )
 from verl.tools.search_post_edit_protocol import (
     TOOL_NAME,
+    EvidenceBudgetError,
     ProtocolError,
+    compact_evidence,
+    evidence_config,
     loads,
     parse_turn,
     resolve_format,
+    tool_error,
     validate_budget,
     validate_queries,
 )
@@ -46,12 +50,27 @@ class SearchPostEditAgentLoop(AgentLoopBase):
         cls.search_tool = tools[0]
         cls._class_initialized = True
 
-    async def _template(self, messages, **options):
+    def _template_sync(self, messages, **options):
         kwargs = dict(self.config.data.get("apply_chat_template_kwargs", {}))
         kwargs.update(options)
         if getattr(self, '_prompt_type', 'inst') == 'fit':
             kwargs['enable_thinking'] = True
-        return await asyncio.to_thread(self.tokenizer.apply_chat_template, messages, tokenize=True, **kwargs)
+        return self.tokenizer.apply_chat_template(messages, tokenize=True, **kwargs)
+
+    async def _template(self, messages, **options):
+        return await asyncio.to_thread(self._template_sync, messages, **options)
+
+    def _tool_ids(self, content, sampled_ids):
+        tool_ids = self._template_sync([{"role": "tool", "content": content}], add_generation_prompt=True)
+        prefix = self._template_sync([{}], add_generation_prompt=False)
+        if prefix:
+            if tool_ids[:len(prefix)] != prefix:
+                raise ValueError("Chat template does not support Hermes incremental tool framing")
+            tool_ids = tool_ids[len(prefix):]
+        eos = getattr(self.tokenizer, "eos_token", None)
+        if eos and self.tokenizer.decode(sampled_ids, skip_special_tokens=False).endswith(eos):
+            tool_ids = self.tokenizer.encode("\n", add_special_tokens=False) + tool_ids
+        return tool_ids
 
     async def run(self, sampling_params, **kwargs):
         extra = kwargs["extra_info"]
@@ -63,6 +82,7 @@ class SearchPostEditAgentLoop(AgentLoopBase):
         rollout = self.config.actor_rollout_ref.rollout
         prompt_type, think_tag = resolve_format(extra)
         self._prompt_type = prompt_type
+        compression = evidence_config(rollout.agent.get("search_post_edit", {}))
         response_limit = rollout.response_length
         schema = copy.deepcopy(self.search_tool.tool_schema.model_dump(exclude_none=True))
         schema["function"]["parameters"]["properties"]["queries"]["maxItems"] = max(1, len(spans))
@@ -87,6 +107,7 @@ class SearchPostEditAgentLoop(AgentLoopBase):
         request_id = uuid4().hex
         rounds = calls = turns = 0
         reason, error, translation = "invalid_output", "", None
+        recovery_reason = recovery_error = ""
         instance_id, _ = await self.search_tool.create(create_kwargs={"span_count": len(spans)})
         try:
             while True:
@@ -130,43 +151,65 @@ class SearchPostEditAgentLoop(AgentLoopBase):
                     if action == "finish":
                         translation, reason = value, "finished"
                         break
+                except ProtocolError as exc:
+                    reason, error = "invalid_output", str(exc)
+                    break
+                if recovery_reason:
+                    reason, error = recovery_reason, recovery_error
+                    break
+                budget = min(compression["max_tool_response_tokens"], response_limit - len(response_ids) - 1)
+                if budget <= 0:
+                    reason = "context_limit"
+                    break
+                metadata = {}
+                count_message = lambda content, sampled_ids=ids: len(self._tool_ids(content, sampled_ids))
+                try:
                     if rounds >= max_rounds:
                         raise ProtocolError("search_round_budget_exhausted")
                     body = validate_queries(value, len(spans))
                 except ProtocolError as exc:
-                    reason, error = "invalid_output", str(exc)
+                    recovery_reason, recovery_error = "invalid_output", str(exc)
+                    evidence = tool_error(recovery_error)
+                else:
+                    # Logical counters include actual search attempts, never error notices.
+                    rounds += 1
+                    calls += len(body["queries"])
+                    try:
+                        with simple_timer("tool_calls", metrics):
+                            observation, _, metadata = await self.search_tool.execute(instance_id, body)
+                    except SearchServiceError as exc:
+                        recovery_reason, recovery_error = "search_failed", str(exc)
+                        evidence = tool_error(recovery_error)
+                    else:
+                        payload = observation.text
+                        try:
+                            payload = loads(observation.text)
+                            evidence, search_metadata = await asyncio.to_thread(
+                                compact_evidence, payload, [q["span_id"] for q in body["queries"]],
+                                tokenizer=self.tokenizer, max_tokens=budget,
+                                field_token_limits=compression["field_token_limits"],
+                                compress_url_and_score=compression["compress_url_and_score"],
+                                search_rounds_remaining=max_rounds - rounds, count_tokens=count_message,
+                            )
+                            metadata["search_metadata"] = search_metadata
+                        except EvidenceBudgetError as exc:
+                            recovery_reason, recovery_error = "context_limit", str(exc)
+                            metadata["raw_response"] = payload
+                            evidence = tool_error(recovery_error)
+                        except ValueError as exc:
+                            recovery_reason, recovery_error = "search_failed", str(exc)
+                            metadata["raw_response"] = payload
+                            evidence = tool_error(recovery_error)
+                if recovery_reason:
+                    metadata["recovery_reason"] = recovery_reason
+                content = json.dumps(evidence, ensure_ascii=False, allow_nan=False)
+                trace.append({"role": "tool", "content": content, "metadata": metadata})
+                tool_ids = await asyncio.to_thread(self._tool_ids, content, ids)
+                if len(tool_ids) > budget:
+                    reason, error = "context_limit", recovery_error
+                    trace[-1]["delivered"] = False
                     break
-                # All parameters are validated before any external request.
-                rounds += 1
-                calls += len(body["queries"])
-                try:
-                    with simple_timer("tool_calls", metrics):
-                        observation, _, metadata = await self.search_tool.execute(instance_id, body)
-                except SearchServiceError as exc:
-                    reason, error = "search_failed", str(exc)
-                    break
-                evidence = loads(observation.text)
-                evidence["search_rounds_remaining"] = max_rounds - rounds
-                observation.text = json.dumps(evidence, ensure_ascii=False, allow_nan=False)
-                trace.append({"role": "tool", "content": observation.text, "metadata": metadata})
-                # Use the existing Hermes incremental framing; preserve original generated IDs.
-                tool_ids = await self._template(
-                    [{"role": "tool", "content": observation.text}],
-                    add_generation_prompt=True,
-                )
-                prefix = await self._template([{}], add_generation_prompt=False)
-                if prefix:
-                    if tool_ids[: len(prefix)] != prefix:
-                        raise ValueError("Chat template does not support Hermes incremental tool framing")
-                    tool_ids = tool_ids[len(prefix) :]
-                # Qwen generation normally stops on im_end before its template newline.
-                # Supply that observation-side separator without changing sampled tokens.
-                eos = getattr(self.tokenizer, "eos_token", None)
-                if eos and self.tokenizer.decode(ids, skip_special_tokens=False).endswith(eos):
-                    tool_ids = self.tokenizer.encode("\n", add_special_tokens=False) + tool_ids
-                if len(response_ids) + len(tool_ids) >= response_limit:
-                    reason = "context_limit"
-                    break
+                trace[-1]["delivered"] = True
                 prompt_ids.extend(tool_ids)
                 response_ids.extend(tool_ids)
                 mask.extend([0] * len(tool_ids))
@@ -187,6 +230,8 @@ class SearchPostEditAgentLoop(AgentLoopBase):
                 "post_edit_translation": translation or "",
                 "post_edit_termination": reason,
                 "post_edit_error": error,
+                "post_edit_recovery_reason": recovery_reason,
+                "post_edit_recovery_error": recovery_error,
                 "post_edit_search_rounds": rounds,
                 "post_edit_search_calls": calls,
                 "post_edit_trace": json.dumps(trace, ensure_ascii=False, allow_nan=False),

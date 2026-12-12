@@ -15,7 +15,6 @@ from verl.tools.schemas import (
 )
 from verl.tools.search_post_edit_protocol import (
     TOOL_SCHEMA,
-    compact_evidence,
     validate_queries,
 )
 
@@ -41,9 +40,10 @@ class TranslationSearchTool(BaseTool):
         super().__init__(config, tool_schema)
         self.url = config.get("service_url") or os.environ.get("SEARCH_SERVICE_URL", "http://127.0.0.1:8080")
         self.timeout = float(config.get("timeout", 130))
-        self.max_response_chars = int(config.get("max_response_chars", 24000))
+        if "max_response_chars" in config:
+            raise ValueError("max_response_chars was removed; configure rollout.agent.search_post_edit token limits")
         concurrency = int(config.get("max_concurrency", 16))
-        if self.timeout <= 0 or self.max_response_chars < 1024 or concurrency < 1:
+        if self.timeout <= 0 or concurrency < 1:
             raise ValueError("Invalid search tool limits")
         self.concurrency = concurrency
         self.semaphore = asyncio.Semaphore(concurrency)
@@ -80,17 +80,12 @@ class TranslationSearchTool(BaseTool):
             async with self.semaphore:
                 response = await self.client.post("/v1/search/batch", json=body)
                 response.raise_for_status()
-                evidence, metadata = compact_evidence(
-                    response.json(),
-                    [q["span_id"] for q in body["queries"]],
-                    self.max_response_chars,
-                )
-            text = json.dumps(evidence, ensure_ascii=False, allow_nan=False)
-            return text, metadata
+                payload = response.json()
+            return json.dumps(payload, ensure_ascii=False, allow_nan=False)
 
         try:
             # Include semaphore queueing in the deadline; compatible with Python 3.10.
-            text, metadata = await asyncio.wait_for(request(), timeout=self.timeout)
+            text = await asyncio.wait_for(request(), timeout=self.timeout)
         except (TimeoutError, httpx.HTTPError, ValueError) as exc:
             raise SearchServiceError(f"search_service_failed:{type(exc).__name__}") from exc
         return (
@@ -98,7 +93,6 @@ class TranslationSearchTool(BaseTool):
             0.0,
             {
                 "queries": body["queries"],
-                "search_metadata": metadata,
             },
         )
 

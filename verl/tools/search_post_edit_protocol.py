@@ -3,8 +3,11 @@
 Keep these two dependency-free copies identical; parity is covered by tests.
 """
 
+import copy
 import json
+import math
 import re
+from urllib.parse import urlsplit
 
 VERSION = "search-post-edit-v2"
 TOOL_NAME = "translation_search_batch"
@@ -229,17 +232,83 @@ def parse_turn(content, tool_calls=None, *, prompt_type='inst', think_tag='think
     return "finish", final["translation"]
 
 
-def compact_evidence(payload, span_ids, max_chars=24000):
-    """Validate service responses and shrink structured evidence without cutting JSON."""
+DEFAULT_EVIDENCE_CONFIG = {
+    "field_token_limits": {"title": 512, "url": 512, "snippet": 512, "summary": 800, "content": 2048},
+    "max_tool_response_tokens": 8192,
+    "compress_url_and_score": True,
+}
+EVIDENCE_POLICY_VERSION = "token-evidence-v1"
+
+
+class EvidenceBudgetError(ValueError):
+    """Even omission markers cannot fit the available tool-message budget."""
+
+
+def evidence_config(options=None):
+    """Resolve partial overrides and reject configuration errors before a rollout."""
+    config = copy.deepcopy(DEFAULT_EVIDENCE_CONFIG)
+    options = dict(options or {})
+    if set(options) - set(config):
+        raise ValueError("Unknown evidence configuration option")
+    limits = dict(options.pop("field_token_limits", {}) or {})
+    if set(limits) - set(config["field_token_limits"]):
+        raise ValueError("Unknown evidence field")
+    config["field_token_limits"].update(limits)
+    config.update(options)
+    for value in [config["max_tool_response_tokens"], *config["field_token_limits"].values()]:
+        if type(value) is not int or value < 1:
+            raise ValueError("Evidence token limits must be positive integers")
+    if type(config["compress_url_and_score"]) is not bool:
+        raise ValueError("compress_url_and_score must be boolean")
+    return config
+
+
+def tool_error(reason):
+    return {
+        "results_by_span": [], "error": reason, "search_rounds_remaining": 0,
+        "instruction": "Search is unavailable. Do not call tools again. Output the final translation now.",
+    }
+
+
+def truncate_tokens(text, limit, tokenizer):
+    """Keep a Unicode-safe prefix; the ellipsis counts towards the token limit."""
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    if len(ids) <= limit:
+        return text
+    suffix = "..."
+    suffix_size = len(tokenizer.encode(suffix, add_special_tokens=False))
+    if suffix_size > limit:
+        raise ValueError("Field token limit cannot fit the ellipsis")
+    end = min(len(ids), limit - suffix_size)
+    while end >= 0:
+        prefix = tokenizer.decode(ids[:end], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        candidate = prefix + suffix
+        if not prefix.endswith("\ufffd") and len(tokenizer.encode(candidate, add_special_tokens=False)) <= limit:
+            return candidate
+        end -= 1
+    return suffix
+
+
+def compact_evidence(payload, span_ids, *, tokenizer, max_tokens=8192,
+                     field_token_limits=None, compress_url_and_score=True,
+                     search_rounds_remaining=None, count_tokens=None):
+    """Validate, truncate fields, then replace lowest-scored results with markers.
+
+    count_tokens optionally counts the serialized JSON including chat framing.
+    Raw evidence and service metadata are returned separately, never in model input.
+    """
+    config = evidence_config(dict(max_tool_response_tokens=max_tokens,
+        field_token_limits=field_token_limits, compress_url_and_score=compress_url_and_score))
+    limits = config["field_token_limits"]
+    count = count_tokens or (lambda text: len(tokenizer.encode(text, add_special_tokens=False)))
     if not isinstance(payload, dict) or not isinstance(payload.get("results_by_span"), list):
         raise ValueError("invalid_search_response")
     rows = payload["results_by_span"]
     if len(rows) != len(span_ids):
         raise ValueError("search_response_span_mismatch")
-    evidence, metadata = [], []
-    limits = {"title": 300, "url": 1000, "snippet": 500, "summary": 3000, "content": 3000}
+    evidence, metadata, ranked = [], [], []
     truncated = False
-    for row, sid in zip(rows, span_ids, strict=False):
+    for row_index, (row, sid) in enumerate(zip(rows, span_ids, strict=True)):
         if not isinstance(row, dict) or type(row.get("span_id")) is not int or row["span_id"] != sid:
             raise ValueError("search_response_span_mismatch")
         if row.get("error") is not None:
@@ -247,7 +316,8 @@ def compact_evidence(payload, span_ids, max_chars=24000):
         if not isinstance(row.get("results"), list):
             raise ValueError("invalid_search_results")
         results = []
-        for result in row["results"]:
+        stats = {"field_truncations": 0, "dropped_results": 0}
+        for index, result in enumerate(row["results"]):
             if not isinstance(result, dict):
                 raise ValueError("invalid_search_result")
             item = {}
@@ -256,19 +326,52 @@ def compact_evidence(payload, span_ids, max_chars=24000):
                 if value is not None:
                     if not isinstance(value, str):
                         raise ValueError("invalid_search_result_text")
-                    item[key] = value[:limit]
-                    truncated |= len(value) > limit
+                    if key == "url" and compress_url_and_score and value:
+                        value = urlsplit(value if "://" in value else "//" + value).netloc
+                    item[key] = truncate_tokens(value, limit, tokenizer)
+                    if item[key] != value:
+                        truncated = True
+                        stats["field_truncations"] += 1
             for key in ("authority", "rerank_score"):
-                if type(result.get(key)) in (int, float):
-                    item[key] = result[key]
+                value = result.get(key)
+                if type(value) in (int, float):
+                    if not math.isfinite(value):
+                        raise ValueError("invalid_search_result_number")
+                    item[key] = round(value, 2) if key == "rerank_score" and compress_url_and_score else value
+            score = result.get("rerank_score")
+            score = score if type(score) in (int, float) else -math.inf
+            ranked.append((score, -len(ranked), row_index, index))
             results.append(item)
         evidence.append({"span_id": sid, "results": results, "filtered_count": row.get("filtered_count", 0)})
-        metadata.append({"span_id": sid, "meta": row.get("meta", {})})
+        metadata.append({"span_id": sid, "meta": row.get("meta", {}),
+                         "raw_results": copy.deepcopy(row["results"]), "compression": stats})
     output = {"results_by_span": evidence, "truncated": truncated}
-    while len(json.dumps(output, ensure_ascii=False, allow_nan=False)) > max_chars:
-        longest = max(evidence, key=lambda row: len(json.dumps(row["results"], ensure_ascii=False)))
-        if not longest["results"]:
-            raise ValueError("search_response_budget_too_small")
-        longest["results"].pop()
+    if search_rounds_remaining is not None:
+        output["search_rounds_remaining"] = search_rounds_remaining
+    serialize = lambda obj: json.dumps(obj, ensure_ascii=False, allow_nan=False)
+    # Count only model-visible fields; service metadata remains outside the prompt.
+    original = {
+        "results_by_span": [
+            {"span_id": row["span_id"], "filtered_count": row.get("filtered_count", 0),
+             "results": [{key: value for key, value in result.items()
+                          if key in {*limits, "authority", "rerank_score"}}
+                         for result in row["results"]]}
+            for row in rows
+        ],
+        "truncated": False,
+    }
+    if search_rounds_remaining is not None:
+        original["search_rounds_remaining"] = search_rounds_remaining
+    before = count(serialize(original))
+    ordered = iter(sorted(ranked))
+    while count(serialize(output)) > max_tokens:
+        try:
+            _, _, row_index, index = next(ordered)
+        except StopIteration as exc:
+            raise EvidenceBudgetError("search_response_budget_too_small") from exc
+        evidence[row_index]["results"][index] = {"omitted": True, "reason": "token_budget_exceeded"}
+        metadata[row_index]["compression"]["dropped_results"] += 1
         output["truncated"] = True
+    if metadata:
+        metadata[0]["compression"].update(original_tokens=before, compacted_tokens=count(serialize(output)))
     return output, metadata
