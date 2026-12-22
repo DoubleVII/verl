@@ -75,12 +75,15 @@ def compute_score(
     Reference/configuration errors raise; malformed predictions receive -1 * scale.
     Calibration sum uses a fixed reference denominator so extra zero-score predictions
     cannot dilute existing calibration errors. Valid rewards have no fixed lower bound.
-    localization_metric selects f1 (default), f2 or f3; assignment and
+    localization_metric selects F-beta via strings such as f1 (default), f6 or f1.5; assignment and
     calibration targets remain position-only. localization_reward is the selected
     unscaled component; span_f1, span_f2 and span_f3 always report their respective metrics.
     """
-    if localization_metric not in ("f1", "f2", "f3"):
-        raise ValueError("localization_metric must be f1, f2 or f3")
+    if not isinstance(localization_metric, str) or not re.fullmatch(r"f[0-9]+(?:\.[0-9]+)?", localization_metric):
+        raise ValueError("localization_metric must be 'f' followed by a positive number, e.g. f6 or f1.5")
+    beta = float(localization_metric[1:])
+    if not math.isfinite(beta) or beta <= 0:
+        raise ValueError("localization_metric beta must be finite and positive")
     for name, value in (
         ("calibration_weight", calibration_weight),
         ("miss_penalty_weight", miss_penalty_weight),
@@ -137,6 +140,18 @@ def compute_score(
         f2 = 5 * proxy["tp"] / (n + 4 * m) if n + m else 1.0
         # F3 gives FN nine times the denominator weight of FP.
         f3 = 10 * proxy["tp"] / (n + 9 * m) if n + m else 1.0
+        legacy_scores = {1: proxy["f1"], 2: f2, 3: f3}
+        if beta in legacy_scores:
+            localization_reward = legacy_scores[beta]
+        elif not n or not m:
+            localization_reward = float(not (n or m))
+        elif beta > 1:
+            # Divide through by beta squared to avoid overflow for large beta.
+            inverse_beta_squared = (1 / beta) ** 2
+            localization_reward = (1 + inverse_beta_squared) * proxy["tp"] / (n * inverse_beta_squared + m)
+        else:
+            beta_squared = beta**2
+            localization_reward = (1 + beta_squared) * proxy["tp"] / (n + beta_squared * m)
         targets = {i: w for i, _, w in proxy["matching"]}
         coverage = {j: w for _, j, w in proxy["matching"]}
         errors = sum((span["confidence"] - targets.get(i, 0.0)) ** 2 for i, span in enumerate(spans))
@@ -148,7 +163,7 @@ def compute_score(
             span_f1=proxy["f1"],
             span_f2=f2,
             span_f3=f3,
-            localization_reward={"f1": proxy["f1"], "f2": f2, "f3": f3}[localization_metric],
+            localization_reward=localization_reward,
             prediction_count=n,
             match_count=len(proxy["matching"]),
             calibration_loss=calibration,

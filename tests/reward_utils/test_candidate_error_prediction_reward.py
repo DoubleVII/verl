@@ -279,13 +279,23 @@ def test_localization_metric_and_penalties(metric, p, g, f1, f2, f3):
         assert row == baseline
 
 
-@pytest.mark.parametrize("metric", [None, True, 2, "F2", "f4", []])
+@pytest.mark.parametrize("metric", [None, True, 2, "F2", "f", "f0", "f-1", "finf", "f6junk", []])
 def test_invalid_localization_metric(metric):
     with pytest.raises(ValueError, match="localization_metric"):
         reward(pred(), localization_metric=metric)
 
 
-@pytest.mark.parametrize("metric", ["f1", "f2", "f3"])
+@pytest.mark.parametrize(
+    "metric,expected", [("f0.5", 5 / 6), ("f1.5", 13 / 22), ("f6", 37 / 73), ("f" + "1" + "0" * 200, 0.5)]
+)
+def test_custom_beta_uses_recall_weight(metric, expected):
+    row = reward(pred("one"), gold("one", "two"), localization_metric=metric, miss_penalty_weight=0)
+    assert row["score"] == pytest.approx(expected)
+    assert row["span_f1"] == pytest.approx(2 / 3)
+    assert reward(pred(), gold(), localization_metric=metric)["score"] == 1
+
+
+@pytest.mark.parametrize("metric", ["f1", "f2", "f3", "f6"])
 def test_localization_batch_and_invalid_output(metric, capsys):
     ps = [pred("one"), pred("one", "two"), "bad"]
     gs = [gold("one", "two"), gold("one"), gold("one")]
